@@ -1,4 +1,4 @@
-﻿<!DOCTYPE html>
+<!DOCTYPE html>
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -30,7 +30,6 @@
     -webkit-tap-highlight-color:transparent;
     user-select:none;-webkit-user-select:none;
   }
-  /* Upload zone */
   #upload-zone{
     display:flex;align-items:center;justify-content:center;
     padding:24px;margin:16px;border:2px dashed var(--surface2);
@@ -44,7 +43,6 @@
   #upload-zone .hint{font-size:13px;opacity:.7}
   input[type=file]{position:absolute;opacity:0;pointer-events:none;width:0;height:0}
 
-  /* Text area */
   #text-area{
     flex:1;overflow-y:auto;padding:8px 16px 16px;
     -webkit-overflow-scrolling:touch;
@@ -58,8 +56,10 @@
     background:var(--highlight);color:var(--text);
     border-left:3px solid var(--accent);padding-left:9px;
   }
+  .paragraph.loading{
+    opacity:.5;
+  }
 
-  /* Control bar */
   #controls{
     flex-shrink:0;background:var(--surface);
     padding:12px 16px calc(12px + var(--safe-bottom));
@@ -87,7 +87,6 @@
   }
   .speed-label{font-size:12px;color:var(--text2);min-width:36px;text-align:center}
 
-  /* Buttons */
   .btn-row{
     display:flex;gap:8px;justify-content:center;align-items:center;
   }
@@ -102,9 +101,9 @@
   button:active{background:var(--accent2)}
   button.primary{background:var(--accent);color:#fff;font-weight:600}
   button.primary:active{background:var(--accent2)}
+  button:disabled{opacity:.4;pointer-events:none}
   button .btn-icon{font-size:18px}
 
-  /* Title bar */
   #title-bar{
     flex-shrink:0;padding:12px 16px;display:flex;
     align-items:center;justify-content:space-between;
@@ -113,7 +112,6 @@
   #title-bar h1{font-size:17px;font-weight:600}
   #doc-title{font-size:13px;color:var(--text2);max-width:160px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
 
-  /* Toast */
   #toast{
     position:fixed;bottom:120px;left:50%;transform:translateX(-50%);
     background:var(--accent);color:#fff;padding:8px 18px;
@@ -122,7 +120,6 @@
   }
   #toast.show{opacity:1}
 
-  /* Empty state */
   .empty-state{
     display:flex;flex-direction:column;align-items:center;
     justify-content:center;height:100%;color:var(--text2);
@@ -130,10 +127,12 @@
   }
   .empty-state .icon{font-size:48px;margin-bottom:12px;opacity:.5}
 
-  /* Loading */
   .loading{display:flex;align-items:center;justify-content:center;padding:24px;color:var(--text2);gap:8px}
   .spinner{width:20px;height:20px;border:2px solid var(--surface2);border-top-color:var(--accent);border-radius:50%;animation:spin .6s linear infinite}
   @keyframes spin{to{transform:rotate(360deg)}}
+
+  #export-btn{font-size:13px;padding:8px 14px;min-height:36px;gap:2px}
+  #export-btn .btn-icon{font-size:14px}
 </style>
 </head>
 <body>
@@ -168,14 +167,13 @@
     <button class="primary" id="btn-play" title="播放"><span class="btn-icon">▶</span> 播放</button>
     <button id="btn-stop" title="停止"><span class="btn-icon">⏹</span></button>
     <button id="btn-next" title="下一段"><span class="btn-icon">⏭</span></button>
+    <button id="export-btn" title="导出MP3"><span class="btn-icon">💾</span></button>
   </div>
 </div>
 
 <div id="toast"></div>
 
-<!-- PDF.js -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/pdf.js/3.11.174/pdf.min.js"></script>
-<!-- Mammoth.js for Word -->
 <script src="https://cdnjs.cloudflare.com/ajax/libs/mammoth/1.6.0/mammoth.browser.min.js"></script>
 
 <script>
@@ -194,6 +192,7 @@
   const btnPlay = document.getElementById('btn-play');
   const btnStop = document.getElementById('btn-stop');
   const btnNext = document.getElementById('btn-next');
+  const exportBtn = document.getElementById('export-btn');
   const toast = document.getElementById('toast');
 
   // State
@@ -201,8 +200,10 @@
   let currentParaIdx = -1;
   let isPlaying = false;
   let isPaused = false;
-  let voices = [];
   let wakeLock = null;
+  let audio = new Audio();
+  let audioCache = {};
+  let prefetchQueue = [];
 
   // Toast
   let toastTimer;
@@ -213,101 +214,90 @@
     toastTimer = setTimeout(()=>toast.classList.remove('show'),2000);
   }
 
-  // Wake Lock — prevent screen sleep during playback
+  // Wake Lock
   async function requestWakeLock(){
     if(!('wakeLock' in navigator)) return;
     try{
       wakeLock = await navigator.wakeLock.request('screen');
       wakeLock.addEventListener('release',()=>{ wakeLock = null; });
-    }catch(e){/* not supported or denied */}
+    }catch(e){}
   }
-
   async function releaseWakeLock(){
     if(wakeLock){ await wakeLock.release(); wakeLock = null; }
   }
-
-  // Re-acquire wake lock when tab becomes visible again
   document.addEventListener('visibilitychange',()=>{
     if(document.visibilityState === 'visible' && isPlaying && !isPaused){
       requestWakeLock();
     }
   });
 
-  // Load voices
-  function loadVoices(){
-    voices = speechSynthesis.getVoices();
-    if(voices.length === 0){
-      // Voices not loaded yet, retry
-      setTimeout(loadVoices,200);
-      return;
+  // Load voices from backend
+  let voiceList = [];
+  async function loadVoices(){
+    try{
+      const resp = await fetch('/api/voices');
+      voiceList = await resp.json();
+      populateVoiceList();
+    }catch(e){
+      // Backend not available, retry
+      setTimeout(loadVoices, 2000);
     }
-    populateVoiceList();
   }
+  loadVoices();
 
   function populateVoiceList(){
-    const groups = {
-      'zh-CN': {label:'中文普通话',voices:[]},
-      'zh-HK': {label:'粤语',voices:[]},
-      'zh-TW': {label:'台湾国语',voices:[]},
-      'en-US': {label:'英语(美式)',voices:[]},
-      'en-GB': {label:'英语(英式)',voices:[]}
-    };
-
-    voices.forEach(v=>{
-      const lang = v.lang;
-      if(groups[lang]) groups[lang].voices.push(v);
-      else if(lang.startsWith('zh-') && !groups[lang]) groups[lang] = {label:'中文(其他)',voices:[v]};
-      else if(lang.startsWith('en-') && !groups[lang]) groups[lang] = {label:'英语(其他)',voices:[v]};
+    if(voiceList.length === 0) return;
+    const groups = {};
+    voiceList.forEach(v=>{
+      if(!groups[v.group]) groups[v.group] = [];
+      groups[v.group].push(v);
     });
 
     voiceSelect.innerHTML = '';
     let savedVoice = localStorage.getItem('tts-voice');
+    const savedSet = !!savedVoice;
 
-    Object.entries(groups).forEach(([lang,g])=>{
-      if(g.voices.length === 0) return;
-      const optgroup = document.createElement('optgroup');
-      optgroup.label = g.label;
-      g.voices.forEach(v=>{
-        const opt = document.createElement('option');
-        opt.value = v.voiceURI;
-        opt.textContent = v.name + (v.default ? ' ☆' : '');
-        if(v.voiceURI === savedVoice) opt.selected = true;
-        optgroup.appendChild(opt);
-      });
-      voiceSelect.appendChild(optgroup);
-    });
-
-    // Fallback: if no groups, show all voices
-    if(voiceSelect.options.length === 0){
+    Object.entries(groups).forEach(([group,voices])=>{
+      const og = document.createElement('optgroup');
+      og.label = group;
       voices.forEach(v=>{
         const opt = document.createElement('option');
-        opt.value = v.voiceURI;
-        opt.textContent = v.name + ' (' + v.lang + ')' + (v.default ? ' ☆' : '');
-        if(v.voiceURI === savedVoice) opt.selected = true;
-        voiceSelect.appendChild(opt);
+        opt.value = v.id;
+        opt.textContent = v.name + ' · ' + v.desc;
+        if(v.id === savedVoice) opt.selected = true;
+        og.appendChild(opt);
       });
+      voiceSelect.appendChild(og);
+    });
+
+    if(!savedSet && voiceList.length > 0){
+      localStorage.setItem('tts-voice', voiceList[0].id);
     }
   }
-
-  speechSynthesis.addEventListener('voiceschanged', loadVoices);
-  loadVoices();
 
   // Save preferences
   voiceSelect.addEventListener('change',()=>{
     localStorage.setItem('tts-voice', voiceSelect.value);
+    clearAudioCache();
   });
   rateSlider.addEventListener('input',()=>{
     rateLabel.textContent = parseFloat(rateSlider.value).toFixed(1)+'x';
     localStorage.setItem('tts-rate', rateSlider.value);
+    clearAudioCache();
   });
-  // Load saved rate
   const savedRate = localStorage.getItem('tts-rate');
   if(savedRate){ rateSlider.value = savedRate; rateLabel.textContent = parseFloat(savedRate).toFixed(1)+'x'; }
+
+  // Clear audio cache when voice/rate changes
+  function clearAudioCache(){
+    Object.values(audioCache).forEach(url=>URL.revokeObjectURL(url));
+    audioCache = {};
+    prefetchQueue = [];
+  }
 
   // File handling
   uploadZone.addEventListener('click',()=>fileInput.click());
   fileInput.addEventListener('change',handleFile);
-
   uploadZone.addEventListener('dragover',e=>{e.preventDefault();uploadZone.classList.add('active')});
   uploadZone.addEventListener('dragleave',()=>uploadZone.classList.remove('active'));
   uploadZone.addEventListener('drop',e=>{
@@ -325,22 +315,16 @@
 
   async function processFile(file){
     stopReading();
+    clearAudioCache();
     paragraphs = [];
     textArea.innerHTML = '<div class="loading"><div class="spinner"></div> 正在解析文档...</div>';
 
     const ext = file.name.split('.').pop().toLowerCase();
     try{
-      if(ext === 'pdf'){
-        paragraphs = await parsePDF(file);
-      }else if(ext === 'docx'){
-        paragraphs = await parseDOCX(file);
-      }else{
-        showToast('不支持的文件格式');
-        textArea.innerHTML = '';
-        return;
-      }
+      if(ext === 'pdf') paragraphs = await parsePDF(file);
+      else if(ext === 'docx') paragraphs = await parseDOCX(file);
+      else{ showToast('不支持的文件格式'); textArea.innerHTML = ''; return; }
     }catch(err){
-      console.error(err);
       textArea.innerHTML = '<div class="empty-state"><span class="icon">😞</span>解析失败，请确认文件格式正确</div>';
       return;
     }
@@ -374,15 +358,13 @@
     const buffer = await file.arrayBuffer();
     const r = await mammoth.extractRawText({arrayBuffer:buffer});
     const text = r.value;
-    const parts = text.split(/\n\s*\n/).map(p=>p.replace(/\n/g,' ').trim()).filter(p=>p.length>0);
-    return parts;
+    return text.split(/\n\s*\n/).map(p=>p.replace(/\n/g,' ').trim()).filter(p=>p.length>0);
   }
 
   function renderParagraphs(){
     textArea.innerHTML = paragraphs.map((t,i)=>
       `<div class="paragraph" data-idx="${i}">${escapeHtml(t)}</div>`
     ).join('');
-
     textArea.querySelectorAll('.paragraph').forEach(el=>{
       el.addEventListener('click',()=>{
         const idx = parseInt(el.dataset.idx);
@@ -397,9 +379,8 @@
     return div.innerHTML;
   }
 
-  // Highlight
   function setActiveParagraph(idx){
-    textArea.querySelectorAll('.paragraph').forEach(el=>el.classList.remove('active'));
+    textArea.querySelectorAll('.paragraph').forEach(el=>el.classList.remove('active','loading'));
     if(idx >= 0 && idx < paragraphs.length){
       const el = textArea.querySelector(`.paragraph[data-idx="${idx}"]`);
       if(el){
@@ -410,53 +391,90 @@
     currentParaIdx = idx;
   }
 
-  // Speech — queue all utterances in one user gesture (required for iOS)
-  function startReading(fromIdx){
-    speechSynthesis.cancel();
-    requestWakeLock();
-    const voice = getSelectedVoice();
-    const rate = parseFloat(rateSlider.value);
-
-    for(let i = fromIdx; i < paragraphs.length; i++){
-      const utterance = new SpeechSynthesisUtterance(paragraphs[i]);
-      utterance.voice = voice;
-      utterance.rate = rate;
-      utterance.lang = voice ? voice.lang : 'zh-CN';
-
-      (function(idx){
-        utterance.onstart = ()=>{
-          currentParaIdx = idx;
-          setActiveParagraph(idx);
-          updatePlayButton();
-        };
-        utterance.onend = ()=>{
-          if(idx === paragraphs.length - 1){
-            stopReading();
-            showToast('朗读完成');
-          }
-        };
-        utterance.onerror = (e)=>{
-          if(e.error !== 'canceled' && e.error !== 'interrupted'){
-            stopReading();
-          }
-        };
-      })(i);
-
-      speechSynthesis.speak(utterance);
+  function setLoading(idx){
+    if(idx >= 0 && idx < paragraphs.length){
+      const el = textArea.querySelector(`.paragraph[data-idx="${idx}"]`);
+      if(el) el.classList.add('loading');
     }
   }
 
-  function getSelectedVoice(){
-    const uri = voiceSelect.value;
-    return voices.find(v=>v.voiceURI === uri) || null;
+  // Audio playback via backend API
+  async function fetchAudio(idx){
+    if(audioCache[idx]) return audioCache[idx];
+    setLoading(idx);
+    const voice = voiceSelect.value;
+    const rate = parseFloat(rateSlider.value);
+    const resp = await fetch('/api/tts',{
+      method:'POST',
+      headers:{'Content-Type':'application/json'},
+      body:JSON.stringify({text:paragraphs[idx],voice,rate})
+    });
+    if(!resp.ok) throw new Error('TTS failed');
+    const blob = await resp.blob();
+    const url = URL.createObjectURL(blob);
+    audioCache[idx] = url;
+    // Remove loading indicator
+    const el = textArea.querySelector(`.paragraph[data-idx="${idx}"]`);
+    if(el) el.classList.remove('loading');
+    return url;
+  }
+
+  async function startReading(fromIdx){
+    stopAudio();
+    isPlaying = true;
+    isPaused = false;
+    updatePlayButton();
+    requestWakeLock();
+    currentParaIdx = fromIdx - 1;
+    await playNext(fromIdx);
+  }
+
+  async function playNext(idx){
+    if(idx >= paragraphs.length || !isPlaying){
+      stopReading();
+      showToast('朗读完成');
+      return;
+    }
+    try{
+      const url = await fetchAudio(idx);
+      if(!isPlaying) return;
+
+      audio.src = url;
+      setActiveParagraph(idx);
+
+      // Pre-fetch next paragraph
+      if(idx + 1 < paragraphs.length && !audioCache[idx+1]){
+        fetchAudio(idx+1).catch(()=>{});
+      }
+
+      audio.onended = ()=>{
+        if(isPlaying && !isPaused) playNext(idx + 1);
+      };
+      audio.onerror = ()=>{
+        stopReading();
+        showToast('音频加载失败');
+      };
+
+      await audio.play();
+    }catch(e){
+      stopReading();
+      showToast('合成失败，请重试');
+    }
+  }
+
+  function stopAudio(){
+    audio.pause();
+    audio.src = '';
+    audio.onended = null;
+    audio.onerror = null;
   }
 
   function stopReading(){
-    speechSynthesis.cancel();
-    releaseWakeLock();
+    stopAudio();
     isPlaying = false;
     isPaused = false;
     updatePlayButton();
+    releaseWakeLock();
   }
 
   function updatePlayButton(){
@@ -470,36 +488,30 @@
   }
 
   function jumpToParagraph(idx){
+    stopAudio();
+    clearAudioCache(); // re-fetch with current voice/rate
     isPlaying = true;
     isPaused = false;
     updatePlayButton();
-    startReading(idx);
+    requestWakeLock();
+    playNext(idx);
   }
 
   // Button handlers
   btnPlay.addEventListener('click',()=>{
-    if(paragraphs.length === 0){
-      showToast('请先上传文档');
-      return;
-    }
+    if(paragraphs.length === 0){ showToast('请先上传文档'); return; }
     if(isPlaying && !isPaused){
-      // Pause
-      speechSynthesis.pause();
-      releaseWakeLock();
+      audio.pause();
       isPaused = true;
+      releaseWakeLock();
       updatePlayButton();
     }else if(isPlaying && isPaused){
-      // Resume
-      speechSynthesis.resume();
-      requestWakeLock();
+      audio.play();
       isPaused = false;
+      requestWakeLock();
       updatePlayButton();
     }else{
-      // Start playing from current or beginning
-      isPlaying = true;
-      isPaused = false;
       const startIdx = currentParaIdx >= 0 ? currentParaIdx : 0;
-      updatePlayButton();
       startReading(startIdx);
     }
   });
@@ -521,10 +533,50 @@
     jumpToParagraph(target);
   });
 
+  exportBtn.addEventListener('click',async ()=>{
+    if(paragraphs.length === 0){ showToast('请先上传文档'); return; }
+    exportBtn.disabled = true;
+    exportBtn.textContent = '生成中...';
+    try{
+      const voice = voiceSelect.value;
+      const rate = parseFloat(rateSlider.value);
+      const title = docTitle.textContent.replace(/\.[^.]+$/,'') || 'audio';
+      const resp = await fetch('/api/export',{
+        method:'POST',
+        headers:{'Content-Type':'application/json'},
+        body:JSON.stringify({paragraphs,voice,rate,title})
+      });
+      const blob = await resp.blob();
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = title+'.mp3';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('MP3 已导出');
+    }catch(e){
+      showToast('导出失败');
+    }
+    exportBtn.disabled = false;
+    exportBtn.innerHTML = '<span class="btn-icon">💾</span>';
+  });
+
+  // Audio element error recovery
+  audio.addEventListener('error',()=>{
+    if(isPlaying && !isPaused){
+      // Try next paragraph on error
+      if(currentParaIdx + 1 < paragraphs.length){
+        playNext(currentParaIdx + 1);
+      }else{
+        stopReading();
+      }
+    }
+  });
+
   // Initial empty state
   textArea.innerHTML = '<div class="empty-state"><span class="icon">📖</span>上传 PDF 或 Word 文档<br>即可开始朗读</div>';
 
-  // Service Worker for offline caching
+  // Service Worker
   if('serviceWorker' in navigator){
     navigator.serviceWorker.register('./sw.js').catch(()=>{});
   }
