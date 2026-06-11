@@ -7,6 +7,31 @@ import asyncio, hashlib, time, edge_tts
 
 app = Flask(__name__)
 
+# Serve static files and SPA
+@app.route('/')
+def serve_index():
+    return _serve_static('index.html')
+
+@app.route('/<path:filename>')
+def serve_static(filename):
+    # Don't interfere with API routes
+    if filename.startswith('api/'):
+        return jsonify({'error':'not found'}), 404
+    return _serve_static(filename)
+
+def _serve_static(filename):
+    import os.path
+    base = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    filepath = os.path.join(base, filename)
+    if os.path.isfile(filepath):
+        mime_map = {'.html':'text/html','.json':'application/json','.js':'application/javascript','.css':'text/css','.svg':'image/svg+xml','.ico':'image/x-icon'}
+        ext = os.path.splitext(filename)[1].lower()
+        return Response(open(filepath,'rb').read(), mimetype=mime_map.get(ext,'application/octet-stream'))
+    # SPA fallback: return index.html for all non-API routes
+    if not filename.startswith('api/') and os.path.isfile(os.path.join(base,'index.html')):
+        return Response(open(os.path.join(base,'index.html'),'rb').read(), mimetype='text/html')
+    return jsonify({'error':'not found'}), 404
+
 VOICES = [
     {"id":"zh-CN-XiaoxiaoNeural","name":"晓晓","group":"中文普通话","gender":"女","desc":"活泼温暖"},
     {"id":"zh-CN-YunxiNeural","name":"云希","group":"中文普通话","gender":"男","desc":"沉稳磁性"},
